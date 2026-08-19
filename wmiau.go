@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"sync"
+
 	"github.com/go-resty/resty/v2"
 	"github.com/jmoiron/sqlx"
 	"github.com/mdp/qrterminal/v3"
@@ -27,22 +29,26 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWa6"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"golang.org/x/net/proxy"
-	"sync"
+	"google.golang.org/protobuf/proto"
 )
 
 // db field declaration as *sqlx.DB
 type MyClient struct {
-	WAClient       *whatsmeow.Client
-	eventHandlerID uint32
-	userID         string
-	token          string
-	db             *sqlx.DB
-	s              *server
+	WAClient         *whatsmeow.Client
+	eventHandlerID   uint32
+	userID           string
+	token            string
+	db               *sqlx.DB
+	s                *server
+	onDemandResponse chan string // signals backfill loop when ON_DEMAND response arrives (chat JID)
 }
 
 // safeGo runs fn in a new goroutine with a defer recover so a panic inside
@@ -183,7 +189,7 @@ func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, 
 		"instanceName": instance_name,
 	}
 
-	log.Debug().Interface("webhookData", data).Msg("Data being sent to webhook")
+	// log.Debug().Interface("webhookData", data).Msg("Data being sent to webhook")
 
 	if webhookurl != "" {
 		log.Info().Str("url", webhookurl).Msg("Calling user webhook")
@@ -196,7 +202,7 @@ func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, 
 			}
 		}
 	} else {
-		log.Warn().Str("userid", userID).Msg("No webhook set for user")
+		// log.Warn().Str("userid", userID).Msg("No webhook set for user")
 	}
 }
 
@@ -512,21 +518,164 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		client = whatsmeow.NewClient(deviceStore, nil)
 	}
 
+	// TODO[q]: WIP
+	// Whatsapp Desktop: 26.31.74 (1035495070)
+	// MacOS: 26.4.1 (25E253)
+	client.QRClientType = whatsmeow.PairClientMacOS
+	store.BaseClientPayload = &waWa6.ClientPayload{
+		Username: nil,
+		Passive:  nil,
+		UserAgent: &waWa6.ClientPayload_UserAgent{
+			Platform:                    waWa6.ClientPayload_UserAgent_MACOS.Enum(),
+			AppVersion:                  store.GetWAVersion().ProtoAppVersion(),
+			Mcc:                         proto.String("000"),
+			Mnc:                         proto.String("000"),
+			OsVersion:                   proto.String("26.4.1"),
+			Manufacturer:                proto.String("Apple"),
+			Device:                      proto.String("macOS"),
+			OsBuildNumber:               proto.String("25E253"),
+			ReleaseChannel:              waWa6.ClientPayload_UserAgent_RELEASE.Enum(),
+			LocaleLanguageIso6391:       proto.String("en"),
+			LocaleCountryIso31661Alpha2: proto.String("US"),
+			// Device fingerprint
+			PhoneID:             nil,
+			DeviceBoard:         nil,
+			DeviceExpID:         nil,
+			DeviceType:          waWa6.ClientPayload_UserAgent_DESKTOP.Enum(),
+			DeviceModelType:     nil,
+			DistributionChannel: waWa6.ClientPayload_UserAgent_APPSTORE.Enum(),
+		},
+		WebInfo: &waWa6.ClientPayload_WebInfo{
+			RefToken: nil,
+			Version:  nil,
+			WebdPayload: &waWa6.ClientPayload_WebInfo_WebdPayload{
+				UsesParticipantInKey:     proto.Bool(true),
+				SupportsStarredMessages:  proto.Bool(true),
+				SupportsDocumentMessages: proto.Bool(true),
+				SupportsURLMessages:      proto.Bool(true),
+				SupportsMediaRetry:       proto.Bool(true),
+				SupportsE2EImage:         proto.Bool(true),
+				SupportsE2EVideo:         proto.Bool(true),
+				SupportsE2EAudio:         proto.Bool(true),
+				SupportsE2EDocument:      proto.Bool(true),
+			},
+			WebSubPlatform: waWa6.ClientPayload_WebInfo_APP_STORE.Enum(),
+			Browser:        nil,
+			BrowserVersion: nil,
+		},
+		PushName:      nil,
+		SessionID:     nil,
+		ShortConnect:  nil,
+		ConnectType:   waWa6.ClientPayload_WIFI_UNKNOWN.Enum(),
+		ConnectReason: waWa6.ClientPayload_USER_ACTIVATED.Enum(),
+		Shards:        nil,
+		DnsSource: &waWa6.ClientPayload_DNSSource{
+			DnsMethod: nil,
+			AppCached: nil,
+		},
+		ConnectAttemptCount: nil,
+		Device:              nil,
+		DevicePairingData: &waWa6.ClientPayload_DevicePairingRegistrationData{
+			ERegid:      nil,
+			EKeytype:    nil,
+			EIdent:      nil,
+			ESkeyID:     nil,
+			ESkeyVal:    nil,
+			ESkeySig:    nil,
+			BuildHash:   nil,
+			DeviceProps: nil,
+		},
+		Product:         waWa6.ClientPayload_WHATSAPP.Enum(), // Or use the newer ClientPayload_WHATSAPP_LID?
+		FbCat:           nil,
+		FbUserAgent:     nil,
+		Oc:              nil,
+		Lc:              nil,
+		IosAppExtension: nil,
+		FbAppID:         nil,
+		FbDeviceID:      nil,
+		Pull:            nil,
+		PaddingBytes:    nil,
+		YearClass:       nil,
+		MemClass:        nil,
+		InteropData: &waWa6.ClientPayload_InteropData{
+			AccountID:          nil,
+			Token:              nil,
+			EnableReadReceipts: nil,
+		},
+		TrafficAnonymization:   waWa6.ClientPayload_STANDARD.Enum(),
+		LidDbMigrated:          nil,
+		AccountType:            nil,
+		ConnectionSequenceInfo: nil,
+		PaaLink:                nil,
+		PreacksCount:           nil,
+		ProcessingQueueSize:    nil,
+		PairedPeripherals:      nil, // This can be used for device fingerprinting
+		TestIsolationID:        nil,
+	}
+	store.DeviceProps = &waCompanionReg.DeviceProps{
+		Os: proto.String("Mac OS 26"),
+		Version: &waCompanionReg.DeviceProps_AppVersion{
+			Primary:   proto.Uint32(26),
+			Secondary: proto.Uint32(31),
+			Tertiary:  proto.Uint32(74),
+		},
+		PlatformType:    waCompanionReg.DeviceProps_DESKTOP.Enum(),
+		RequireFullSync: proto.Bool(true),
+		HistorySyncConfig: &waCompanionReg.DeviceProps_HistorySyncConfig{
+			FullSyncDaysLimit:                        proto.Uint32(3650),  // 10 years, should be dynamic per CPN/org
+			FullSyncSizeMbLimit:                      proto.Uint32(10240), // 10GB to simulate unlimited, for us, we should measure the biggest sync object and decide the number (e.g.: <300Mb)
+			StorageQuotaMb:                           proto.Uint32(10240), // Unlimited
+			InlineInitialPayloadInE2EeMsg:            proto.Bool(true),    // I'm seeing a WebE2E message in each convo as first message, may disable this
+			RecentSyncDaysLimit:                      proto.Uint32(90),
+			SupportCallLogHistory:                    proto.Bool(true), // Receive on NON_BLOCKING_DATA
+			SupportBotUserAgentChatHistory:           proto.Bool(true),
+			SupportCagReactionsAndPolls:              proto.Bool(true),
+			SupportBizHostedMsg:                      proto.Bool(true),
+			SupportRecentSyncChunkMessageCountTuning: proto.Bool(true),
+			SupportHostedGroupMsg:                    proto.Bool(true),
+			SupportFbidBotChatHistory:                proto.Bool(true),
+			SupportAddOnHistorySyncMigration:         proto.Bool(true),
+			SupportMessageAssociation:                proto.Bool(true),
+			SupportGroupHistory:                      proto.Bool(true),
+			OnDemandReady:                            proto.Bool(true),
+			SupportGuestChat:                         nil,
+			CompleteOnDemandReady:                    proto.Bool(true),
+			ThumbnailSyncDaysLimit:                   proto.Uint32(0), // We don't need thumbnail, so just disable it to save message size
+			InitialSyncMaxMessagesPerChat:            proto.Uint32(1000),
+			SupportManusHistory:                      proto.Bool(false), // ManusAI?
+			SupportHatchHistory:                      proto.Bool(true),
+			SupportedBotChannelFbids:                 nil,
+			SupportInlineContacts:                    proto.Bool(true),
+		},
+	}
+
 	// Now we can use the client with the manager
 	clientManager.SetWhatsmeowClient(userID, client)
 
-	store.DeviceProps.PlatformType = getPlatformTypeEnum(*platformType)
-	store.DeviceProps.Os = osName
+	//store.DeviceProps.PlatformType = getPlatformTypeEnum(*platformType)
+	//store.DeviceProps.Os = osName
 
 	mycli := MyClient{
-		WAClient:       client,
-		eventHandlerID: 1,
-		userID:         userID,
-		token:          token,
-		db:             s.db,
-		s:              s,
+		WAClient:         client,
+		eventHandlerID:   1,
+		userID:           userID,
+		token:            token,
+		db:               s.db,
+		s:                s,
+		onDemandResponse: make(chan string, 64),
 	}
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
+
+	// TODO[q]: WIP
+	go func() {
+		time.Sleep(30 * time.Second)
+
+		log.Info().
+			Str("userID", mycli.userID).
+			Msg("Startup complete, starting backfill loop")
+
+		mycli.startBackfillLoop()
+	}()
 
 	// Store the MyClient in clientManager
 	clientManager.SetMyClient(userID, &mycli)
@@ -815,6 +964,226 @@ func fileToBase64(filepath string) (string, string, error) {
 	return base64.StdEncoding.EncodeToString(data), mimeType, nil
 }
 
+// sendOnDemandAndWait sends an on-demand request and waits for the ON_DEMAND response.
+// Returns true if a response was received, false on timeout.
+func (mycli *MyClient) sendOnDemandAndWait(requestJID types.JID, anchor AnchorCandidate, timeout time.Duration) bool {
+	msgInfo := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     requestJID,
+			IsFromMe: anchor.FromMe,
+			IsGroup:  false,
+		},
+		ID:        anchor.ID,
+		Timestamp: time.Unix(anchor.TS, 0),
+	}
+
+	historyMsg := mycli.WAClient.BuildHistorySyncRequest(msgInfo, 500)
+	if historyMsg == nil {
+		return false
+	}
+
+	// Drain any stale responses before sending
+	for {
+		select {
+		case <-mycli.onDemandResponse:
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	_, err := mycli.WAClient.SendMessage(
+		context.Background(),
+		mycli.WAClient.Store.ID.ToNonAD(),
+		historyMsg,
+		whatsmeow.SendRequestExtra{Peer: true},
+	)
+	if err != nil {
+		log.Warn().Err(err).Str("chatJID", requestJID.String()).Msg("Failed to send on-demand sync request")
+		return false
+	}
+
+	log.Info().
+		Str("requestJID", requestJID.String()).
+		Str("anchorID", anchor.ID).
+		Int64("anchorTS", anchor.TS).
+		Bool("anchorFromMe", anchor.FromMe).
+		Msg("On-demand request sent, waiting for response")
+
+	select {
+	case <-mycli.onDemandResponse:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// startBackfillLoop queries incomplete conversations and dispatches them to a pool
+// of workers that each run send-one-wait-for-response on-demand sync requests.
+func (mycli *MyClient) startBackfillLoop() {
+	if mycli.userID == "" {
+		return
+	}
+
+	const (
+		numWorkers      = 3
+		responseTimeout = 10 * time.Second
+	)
+
+	for {
+		incomplete, err := mycli.s.getIncompleteConversations(mycli.userID)
+		if err != nil {
+			log.Error().Err(err).Str("userID", mycli.userID).Msg("Failed to query incomplete conversations")
+			return
+		}
+
+		if len(incomplete) == 0 {
+			log.Info().Str("userID", mycli.userID).Msg("All conversations synced or failed, backfill complete")
+			return
+		}
+
+		// Filter to actionable conversations and resolve JIDs
+		type backfillJob struct {
+			conv       ConversationSyncStatus
+			requestJID types.JID
+		}
+		var jobs []backfillJob
+		skipped := 0
+		markFailed := func(userID, chatJID, reason string) {
+			mycli.s.db.Exec(`UPDATE conversation_sync_status SET sync_phase='failed', failure_reason=$3, updated_at=NOW() WHERE user_id=$1 AND chat_jid=$2`,
+				userID, chatJID, reason)
+		}
+		for _, conv := range incomplete {
+			chatJID, err := types.ParseJID(conv.ChatJID)
+			if err != nil {
+				markFailed(mycli.userID, conv.ChatJID, "invalid_jid")
+				skipped++
+				continue
+			}
+			if chatJID.Server == types.GroupServer || chatJID.Server == types.BroadcastServer {
+				skipped++
+				continue
+			}
+			if conv.OldestSyncedMsgID == nil || conv.OldestSyncedMsgTS == nil {
+				markFailed(mycli.userID, conv.ChatJID, "no_anchor")
+				skipped++
+				continue
+			}
+			requestJID := chatJID
+			if chatJID.Server == types.HiddenUserServer {
+				pnJID, err := mycli.WAClient.Store.LIDs.GetPNForLID(context.Background(), chatJID)
+				if err != nil || pnJID.IsEmpty() {
+					markFailed(mycli.userID, conv.ChatJID, "lid_unresolvable")
+					skipped++
+					continue
+				}
+				requestJID = pnJID
+			}
+			jobs = append(jobs, backfillJob{conv: conv, requestJID: requestJID})
+		}
+
+		log.Info().Str("userID", mycli.userID).
+			Int("total", len(incomplete)).
+			Int("actionable", len(jobs)).
+			Int("skipped", skipped).
+			Msg("Backfill loop: dispatching to worker pool")
+
+		if len(jobs) == 0 {
+			return
+		}
+
+		mycli.s.startSyncPhase(mycli.userID, "on_demand_backfill")
+
+		jobCh := make(chan backfillJob, len(jobs))
+		for _, j := range jobs {
+			jobCh <- j
+		}
+		close(jobCh)
+
+		var mu sync.Mutex
+		succeeded := 0
+		failed := 0
+
+		var wg sync.WaitGroup
+		for w := 0; w < numWorkers; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for job := range jobCh {
+					if mycli.WAClient == nil || !mycli.WAClient.IsConnected() {
+						return
+					}
+
+					chatName := ""
+					if job.conv.ChatName != nil {
+						chatName = *job.conv.ChatName
+					}
+
+					anchor := AnchorCandidate{
+						ID:     *job.conv.OldestSyncedMsgID,
+						TS:     *job.conv.OldestSyncedMsgTS,
+						FromMe: job.conv.OldestSyncedMsgFromMe,
+					}
+
+					log.Info().
+						Int("worker", workerID).
+						Str("chatJID", job.conv.ChatJID).
+						Str("requestJID", job.requestJID.String()).
+						Str("chatName", chatName).
+						Str("anchorID", anchor.ID).
+						Int64("anchorTS", anchor.TS).
+						Msg("Sending on-demand sync request")
+
+					// Record on-demand attempt and start time
+					mycli.s.db.Exec(`UPDATE conversation_sync_status SET ondemand_attempts = ondemand_attempts + 1, ondemand_started_at = COALESCE(ondemand_started_at, NOW()), updated_at=NOW() WHERE user_id=$1 AND chat_jid=$2`,
+						mycli.userID, job.conv.ChatJID)
+
+					if mycli.sendOnDemandAndWait(job.requestJID, anchor, responseTimeout) {
+						log.Info().
+							Int("worker", workerID).
+							Str("chatJID", job.conv.ChatJID).
+							Msg("On-demand sync response received")
+						mycli.s.db.Exec(`UPDATE conversation_sync_status SET ondemand_finished_at=NOW(), updated_at=NOW() WHERE user_id=$1 AND chat_jid=$2`,
+							mycli.userID, job.conv.ChatJID)
+						mu.Lock()
+						succeeded++
+						mu.Unlock()
+					} else {
+						log.Warn().
+							Int("worker", workerID).
+							Str("chatJID", job.conv.ChatJID).
+							Msg("No response, marking failed")
+						mycli.s.db.Exec(`UPDATE conversation_sync_status SET sync_phase='failed', failure_reason='timeout', ondemand_finished_at=NOW(), updated_at=NOW() WHERE user_id=$1 AND chat_jid=$2`,
+							mycli.userID, job.conv.ChatJID)
+						mu.Lock()
+						failed++
+						mu.Unlock()
+					}
+
+					time.Sleep(1 * time.Second)
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		mycli.s.finishSyncPhase(mycli.userID, "on_demand_backfill", succeeded+failed, 0)
+
+		log.Info().
+			Str("userID", mycli.userID).
+			Int("succeeded", succeeded).
+			Int("failed", failed).
+			Int("skipped", skipped).
+			Msg("Backfill loop pass complete")
+
+		if succeeded == 0 {
+			log.Info().Str("userID", mycli.userID).Msg("No successful syncs this pass, stopping backfill")
+			return
+		}
+
+		time.Sleep(3 * time.Second)
+	}
+}
+
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	txtid := mycli.userID
 	postmap := make(map[string]interface{})
@@ -876,91 +1245,45 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			log.Info().Str("jid", jid.String()).Str("userid", txtid).Str("token", token).Msg("User information set")
 		}
 
-		// Check if automatic history sync is enabled and trigger it after QR code is scanned
-		var daysToSyncHistory int
-		query := "SELECT COALESCE(days_to_sync_history, 0) FROM users WHERE id=$1"
-		query = mycli.db.Rebind(query)
-		err = mycli.db.Get(&daysToSyncHistory, query, mycli.userID)
-		if err != nil {
-			log.Warn().Err(err).Str("userID", mycli.userID).Msg("Failed to get days_to_sync_history from database")
-		} else if daysToSyncHistory > 0 {
-			// Trigger history sync in a goroutine to avoid blocking
-			// Wait a bit for the connection to be fully established
-			go func() {
-				time.Sleep(2 * time.Second) // Give WhatsApp time to fully establish connection
+		// Start backfill loop after passive sync has time to complete
+		go func() {
+			// Wait for passive sync (INITIAL_BOOTSTRAP -> RECENT -> FULL) to deliver
+			// The FULL sync typically arrives ~10s after pairing
+			time.Sleep(60 * time.Second)
 
-				log.Info().
-					Str("userID", mycli.userID).
-					Int("days", daysToSyncHistory).
-					Msg("Triggering automatic history sync after QR code scan")
+			log.Info().
+				Str("userID", mycli.userID).
+				Msg("Post-pairing delay complete, starting backfill loop")
 
-				// Use the SyncWhatsAppHistory logic but for a single user
-				// Calculate message count based on days (estimate: 15 messages per day)
-				count := daysToSyncHistory * 15
-				if count > 500 {
-					count = 500 // WhatsApp limit
-				}
-				if count < 50 {
-					count = 50 // Minimum reasonable count
-				}
-
-				// Get chats from WhatsApp (contacts and groups)
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-
-				var chatJIDs []string
-
-				// Get all contacts
-				contacts, err := mycli.WAClient.Store.Contacts.GetAllContacts(ctx)
-				if err != nil {
-					log.Error().Err(err).Str("userID", mycli.userID).Msg("Failed to get contacts for history sync")
-				} else {
-					for jid := range contacts {
-						chatJIDs = append(chatJIDs, jid.String())
-					}
-				}
-
-				// Get all groups
-				groups, err := mycli.WAClient.GetJoinedGroups(ctx)
-				if err != nil {
-					log.Error().Err(err).Str("userID", mycli.userID).Msg("Failed to get groups for history sync")
-				} else {
-					for _, group := range groups {
-						chatJIDs = append(chatJIDs, group.JID.String())
-					}
-				}
-
-				// Sync each chat with a small delay between requests
-				for _, chatJIDStr := range chatJIDs {
-					chatJID, err := types.ParseJID(chatJIDStr)
-					if err != nil {
-						log.Warn().Err(err).Str("chatJID", chatJIDStr).Msg("Failed to parse chat JID, skipping")
-						continue
-					}
-
-					// Use the syncHistoryForChat function from handlers.go
-					err = mycli.s.syncHistoryForChat(context.Background(), mycli.userID, chatJID, count)
-					if err != nil {
-						log.Warn().Err(err).Str("chatJID", chatJIDStr).Msg("Failed to sync history for chat")
-					} else {
-						log.Info().Str("chatJID", chatJIDStr).Int("count", count).Msg("History sync request sent for chat")
-					}
-
-					// Small delay between requests to avoid overwhelming WhatsApp
-					time.Sleep(100 * time.Millisecond)
-				}
-
-				log.Info().
-					Str("userID", mycli.userID).
-					Int("days", daysToSyncHistory).
-					Int("chatsSynced", len(chatJIDs)).
-					Msg("Automatic history sync completed after QR code scan")
-			}()
-		}
+			mycli.startBackfillLoop()
+		}()
 	case *events.StreamReplaced:
 		log.Info().Msg("Received StreamReplaced event")
 		return
 	case *events.Message:
+
+		// Check for FULL_HISTORY_SYNC_ON_DEMAND response
+		if protoMsg := evt.Message.GetProtocolMessage(); protoMsg != nil {
+			if peerResp := protoMsg.GetPeerDataOperationRequestResponseMessage(); peerResp != nil {
+				if peerResp.GetPeerDataOperationRequestType() == waE2E.PeerDataOperationRequestType_FULL_HISTORY_SYNC_ON_DEMAND {
+					for _, result := range peerResp.GetPeerDataOperationResult() {
+						resp := result.GetFullHistorySyncOnDemandRequestResponse()
+						if resp != nil {
+							requestID := ""
+							if meta := resp.GetRequestMetadata(); meta != nil {
+								requestID = meta.GetRequestID()
+							}
+							log.Info().
+								Str("userID", mycli.userID).
+								Str("requestID", requestID).
+								Int32("responseCode", int32(resp.GetResponseCode())).
+								Str("responseCodeName", resp.GetResponseCode().String()).
+								Msg("Received FULL_HISTORY_SYNC_ON_DEMAND response")
+						}
+					}
+				}
+			}
+		}
 
 		var s3Config struct {
 			Enabled       string `db:"s3_enabled"`
@@ -1047,24 +1370,24 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 			}
 		}
-    
-    if encMessage := evt.Message.GetSecretEncryptedMessage(); encMessage != nil {
-        decrypted, derr := mycli.WAClient.DecryptSecretEncryptedMessage(context.Background(), evt)
-        if derr != nil {
-            log.Warn().
-                Err(derr).
-                Str("messageID", evt.Info.ID).
-                Str("secretEncType", encMessage.GetSecretEncType().String()).
-                Msg("DecryptSecretEncryptedMessage failed")
-        } else if decrypted != nil {
-            log.Info().
-                Str("messageID", evt.Info.ID).
-                Str("secretEncType", encMessage.GetSecretEncType().String()).
-                Msg("Decrypted secretEncryptedMessage; swapping evt.Message")
-                evt.Message = decrypted
-        }
-    }
-    
+
+		if encMessage := evt.Message.GetSecretEncryptedMessage(); encMessage != nil {
+			decrypted, derr := mycli.WAClient.DecryptSecretEncryptedMessage(context.Background(), evt)
+			if derr != nil {
+				log.Warn().
+					Err(derr).
+					Str("messageID", evt.Info.ID).
+					Str("secretEncType", encMessage.GetSecretEncType().String()).
+					Msg("DecryptSecretEncryptedMessage failed")
+			} else if decrypted != nil {
+				log.Info().
+					Str("messageID", evt.Info.ID).
+					Str("secretEncType", encMessage.GetSecretEncType().String()).
+					Msg("Decrypted secretEncryptedMessage; swapping evt.Message")
+				evt.Message = decrypted
+			}
+		}
+
 		if !*skipMedia {
 
 			isIncoming := !evt.Info.IsFromMe
@@ -1238,11 +1561,13 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					evt.Info.Chat.String(),
 					evt.Info.Sender.String(),
 					evt.Info.ID,
+					evt.Info.Timestamp,
 					messageType,
 					textContent,
 					mediaLink,
 					replyToMessageID,
 					string(evtJSON),
+					"live",
 				)
 				if err != nil {
 					log.Error().Err(err).Msg("Failed to save message to history")
@@ -1296,10 +1621,31 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	case *events.HistorySync:
 		postmap["type"] = "HistorySync"
 		dowebhook = 1
-
 		// Save HistorySync messages to message_history table
+		if len(evt.Data.CallLogRecords) > 0 {
+			log.Info().Msg("Found log records")
+		}
 		if evt.Data != nil && evt.Data.Conversations != nil {
+			for _, con := range evt.Data.Conversations {
+				if con.GetID() == "149250751127700@lid" {
+					log.Info().Msg("Call conversation found")
+				}
+			}
 			go func() {
+				// Determine sync source for message_history tracking
+				msgSyncSource := "unknown"
+				switch evt.Data.GetSyncType() {
+				case waHistorySync.HistorySync_INITIAL_BOOTSTRAP:
+					msgSyncSource = "bootstrap"
+				case waHistorySync.HistorySync_RECENT:
+					msgSyncSource = "recent"
+				case waHistorySync.HistorySync_FULL:
+					msgSyncSource = "full"
+				case waHistorySync.HistorySync_ON_DEMAND:
+					msgSyncSource = "on_demand"
+				}
+
+				mycli.s.startSyncPhase(mycli.userID, msgSyncSource)
 
 				// Get the account owner's JID for messages sent by the instance
 				accountOwnerJID := ""
@@ -1352,6 +1698,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						} else {
 							// Message from someone else
 							participantJID := messageKey.GetParticipant()
+							if participantJID == "" {
+								participantJID = msg.Message.GetParticipant()
+							}
 							if chatJID.Server == types.GroupServer || chatJID.Server == types.BroadcastServer {
 								// Group message: use participant JID
 								senderJID = participantJID
@@ -1363,7 +1712,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// If senderJID is still empty, skip this message
 						if senderJID == "" {
-							log.Warn().Str("messageID", messageID).Msg("Cannot determine sender JID, skipping message")
+							if b, err := json.Marshal(msg); err != nil {
+								log.Error().Err(err).Str("messageID", messageID).Msg("Failed to marshal history sync message")
+							} else {
+								log.Warn().Str("messageID", messageID).Str("message", string(b)).Msg("Cannot determine sender JID, skipping message")
+							}
 							continue
 						}
 
@@ -1528,28 +1881,30 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// Save message to history
 						// Only save if there's meaningful content
-						if textContent != "" || mediaLink != "" || (messageType != "text" && messageType != "reaction") {
-							err = mycli.s.saveMessageToHistory(
-								mycli.userID,
-								chatJID.String(),
-								senderJID,
-								messageID,
-								messageType,
-								textContent,
-								mediaLink,
-								quotedMessageID,
-								string(evtJSON),
-							)
-							if err != nil {
-								log.Error().Err(err).
-									Str("userID", mycli.userID).
-									Str("chatJID", chatJID.String()).
-									Str("messageID", messageID).
-									Msg("Failed to save HistorySync message to history")
-							} else {
-								savedCount++
-							}
+						// if textContent != "" || mediaLink != "" || (messageType != "text" && messageType != "reaction") {
+						err = mycli.s.saveMessageToHistory(
+							mycli.userID,
+							chatJID.String(),
+							senderJID,
+							messageID,
+							msgTimestamp,
+							messageType,
+							textContent,
+							mediaLink,
+							quotedMessageID,
+							string(evtJSON),
+							msgSyncSource,
+						)
+						if err != nil {
+							log.Error().Err(err).
+								Str("userID", mycli.userID).
+								Str("chatJID", chatJID.String()).
+								Str("messageID", messageID).
+								Msg("Failed to save HistorySync message to history")
+						} else {
+							savedCount++
 						}
+						// }
 					}
 				}
 
@@ -1559,6 +1914,180 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						Int("savedCount", savedCount).
 						Msg("Saved HistorySync messages to message_history")
 				}
+
+				// Track per-conversation sync status
+				if mycli.s.db.DriverName() == "postgres" {
+					syncType := evt.Data.GetSyncType()
+					syncPhase := "pending"
+					switch syncType {
+					case waHistorySync.HistorySync_INITIAL_BOOTSTRAP:
+						syncPhase = "bootstrap"
+					case waHistorySync.HistorySync_RECENT:
+						syncPhase = "recent"
+					case waHistorySync.HistorySync_FULL:
+						syncPhase = "full"
+					case waHistorySync.HistorySync_ON_DEMAND:
+						syncPhase = "on_demand"
+					}
+
+					for _, conv := range evt.Data.Conversations {
+						if conv == nil || conv.ID == nil {
+							continue
+						}
+
+						transferType := int(conv.GetEndOfHistoryTransferType())
+						displayName := conv.GetName()
+						if displayName == "" {
+							displayName = conv.GetDisplayName()
+						}
+
+						var oldestMsgID, newestMsgID *string
+						var oldestMsgTS, newestMsgTS *int64
+						oldestFromMe := false
+						for _, msg := range conv.Messages {
+							if msg == nil || msg.Message == nil || msg.Message.GetKey() == nil {
+								continue
+							}
+							ts := int64(msg.Message.GetMessageTimestamp())
+							msgID := msg.Message.GetKey().GetID()
+							if ts == 0 || msgID == "" {
+								continue
+							}
+							if oldestMsgTS == nil || ts < *oldestMsgTS {
+								oldestMsgID = &msgID
+								oldestMsgTS = &ts
+								oldestFromMe = msg.Message.GetKey().GetFromMe()
+							}
+							if newestMsgTS == nil || ts > *newestMsgTS {
+								newestMsgID = &msgID
+								newestMsgTS = &ts
+							}
+						}
+
+						phase := syncPhase
+						if transferType == int(waHistorySync.Conversation_COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY) {
+							phase = "complete"
+						} else if oldestMsgTS != nil {
+							boundary := time.Now().AddDate(0, 0, -3650).Unix()
+							if *oldestMsgTS <= boundary {
+								phase = "complete"
+							}
+						}
+
+						if displayName == "" {
+							chatJIDParsed, parseErr := types.ParseJID(*conv.ID)
+							if parseErr == nil {
+								// Try contact store (push name, address book, business name)
+								contactInfo, contactErr := mycli.WAClient.Store.Contacts.GetContact(context.Background(), chatJIDParsed)
+								if contactErr == nil && contactInfo.Found {
+									switch {
+									case contactInfo.FullName != "":
+										displayName = contactInfo.FullName
+									case contactInfo.PushName != "":
+										displayName = contactInfo.PushName
+									case contactInfo.BusinessName != "":
+										displayName = contactInfo.BusinessName
+									case contactInfo.FirstName != "":
+										displayName = contactInfo.FirstName
+									}
+								}
+								// For LID JIDs, also try the resolved phone-number JID's contact
+								if displayName == "" && chatJIDParsed.Server == types.HiddenUserServer {
+									pnJID, lidErr := mycli.WAClient.Store.LIDs.GetPNForLID(context.Background(), chatJIDParsed)
+									if lidErr == nil && !pnJID.IsEmpty() {
+										pnContact, pnErr := mycli.WAClient.Store.Contacts.GetContact(context.Background(), pnJID)
+										if pnErr == nil && pnContact.Found {
+											switch {
+											case pnContact.FullName != "":
+												displayName = pnContact.FullName
+											case pnContact.PushName != "":
+												displayName = pnContact.PushName
+											case pnContact.BusinessName != "":
+												displayName = pnContact.BusinessName
+											case pnContact.FirstName != "":
+												displayName = pnContact.FirstName
+											}
+										}
+										// Last resort: use the phone number itself
+										if displayName == "" {
+											displayName = "+" + pnJID.User
+										}
+									}
+								}
+								// For phone-number JIDs, use the number as last resort
+								if displayName == "" && chatJIDParsed.Server == types.DefaultUserServer {
+									displayName = "+" + chatJIDParsed.User
+								}
+							}
+						}
+						var chatName *string
+						if displayName != "" {
+							chatName = &displayName
+						}
+
+						// Derive chat_type and lid_resolved from JID
+						chatType := "1:1"
+						lidResolved := false
+						if chatJIDParsed, parseErr := types.ParseJID(*conv.ID); parseErr == nil {
+							switch chatJIDParsed.Server {
+							case types.GroupServer:
+								chatType = "group"
+							case types.BroadcastServer:
+								chatType = "broadcast"
+							case types.HiddenUserServer:
+								lidResolved = true
+							}
+						}
+
+						// Count messages in this batch
+						batchMsgCount := len(conv.Messages)
+						passiveMsgCount := 0
+						if msgSyncSource != "on_demand" {
+							passiveMsgCount = batchMsgCount
+						}
+
+						status := ConversationSyncStatus{
+							UserID:                   mycli.userID,
+							ChatJID:                  *conv.ID,
+							ChatName:                 chatName,
+							ChatType:                 chatType,
+							EndOfHistoryTransferType: transferType,
+							OldestSyncedMsgID:        oldestMsgID,
+							OldestSyncedMsgTS:        oldestMsgTS,
+							OldestSyncedMsgFromMe:    oldestFromMe,
+							NewestSyncedMsgID:        newestMsgID,
+							NewestSyncedMsgTS:        newestMsgTS,
+							SyncPhase:                phase,
+							PassiveMessageCount:      passiveMsgCount,
+							LidResolved:              lidResolved,
+						}
+
+						if err := mycli.s.upsertConversationSyncStatus(status); err != nil {
+							log.Error().Err(err).
+								Str("chatJID", *conv.ID).
+								Msg("Failed to upsert conversation sync status")
+						}
+
+						// Signal backfill loop if this is an ON_DEMAND response
+						if syncType == waHistorySync.HistorySync_ON_DEMAND {
+							msgCount := len(conv.Messages)
+							mycli.s.db.Exec(`UPDATE conversation_sync_status SET ondemand_message_count = ondemand_message_count + $3, updated_at=NOW() WHERE user_id=$1 AND chat_jid=$2`,
+								mycli.userID, *conv.ID, msgCount)
+							select {
+							case mycli.onDemandResponse <- *conv.ID:
+							default:
+							}
+						}
+					}
+
+					log.Info().
+						Str("userID", mycli.userID).
+						Str("syncType", syncType.String()).
+						Int("conversations", len(evt.Data.Conversations)).
+						Msg("Updated conversation sync status from HistorySync")
+				}
+
+				mycli.s.finishSyncPhase(mycli.userID, msgSyncSource, len(evt.Data.Conversations), savedCount)
 			}()
 		}
 

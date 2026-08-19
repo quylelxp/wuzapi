@@ -63,14 +63,14 @@ func (s *server) routes() {
 	c = c.Append(hlog.NewHandler(routerLog))
 
 	c = c.Append(hlog.AccessHandler(func(r *http.Request, status, size int, duration time.Duration) {
-		hlog.FromRequest(r).Info().
-			Str("method", r.Method).
-			Stringer("url", r.URL).
-			Int("status", status).
-			Int("size", size).
-			Dur("duration", duration).
-			Str("userid", r.Context().Value("userinfo").(Values).Get("Id")).
-			Msg("Got API Request")
+		//hlog.FromRequest(r).Info().
+		//	Str("method", r.Method).
+		//	Stringer("url", r.URL).
+		//	Int("status", status).
+		//	Int("size", size).
+		//	Dur("duration", duration).
+		//	Str("userid", r.Context().Value("userinfo").(Values).Get("Id")).
+		//	Msg("Got API Request")
 	}))
 
 	c = c.Append(hlog.RemoteAddrHandler("ip"))
@@ -88,6 +88,8 @@ func (s *server) routes() {
 	s.router.Handle("/session/passkey-confirm", c.Then(s.PasskeyConfirm())).Methods("POST")
 	s.router.Handle("/session/passkey-status", c.Then(s.GetPasskeyStatus())).Methods("GET")
 	s.router.Handle("/session/history", c.Then(s.RequestHistorySync())).Methods("GET")
+	s.router.Handle("/session/fullhistorysync", c.Then(s.RequestFullHistorySync())).Methods("GET")
+	s.router.Handle("/session/syncconvo", c.Then(s.SyncConversation())).Methods("GET")
 
 	s.router.Handle("/webhook", c.Then(s.SetWebhook())).Methods("POST")
 	s.router.Handle("/webhook", c.Then(s.GetWebhook())).Methods("GET")

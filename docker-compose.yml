@@ -1,34 +1,34 @@
 services:
-  wuzapi-server:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "${WUZAPI_PORT:-8080}:8080"
-    environment:
-      - WUZAPI_ADMIN_TOKEN=${WUZAPI_ADMIN_TOKEN}
-      - WUZAPI_GLOBAL_ENCRYPTION_KEY=${WUZAPI_GLOBAL_ENCRYPTION_KEY}
-      - WUZAPI_GLOBAL_HMAC_KEY=${WUZAPI_GLOBAL_HMAC_KEY:-}
-      - WUZAPI_GLOBAL_WEBHOOK=${WUZAPI_GLOBAL_WEBHOOK:-}
-      - DB_USER=${DB_USER:-wuzapi}
-      - DB_PASSWORD=${DB_PASSWORD:-wuzapi}
-      - DB_NAME=${DB_NAME:-wuzapi}
-      - DB_HOST=db
-      - DB_PORT=${DB_PORT:-5432}
-      - TZ=${TZ:-America/Sao_Paulo}
-      - WEBHOOK_FORMAT=${WEBHOOK_FORMAT:-json}
-      - SESSION_DEVICE_NAME=${SESSION_DEVICE_NAME:-WuzAPI}
-      # RabbitMQ configuration Optional
-      - RABBITMQ_URL=amqp://wuzapi:wuzapi@rabbitmq:5672/
-      - RABBITMQ_QUEUE=whatsapp_events
-    depends_on:
-      db:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-    networks:
-      - wuzapi-network
-    restart: on-failure
+  # wuzapi-server:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   ports:
+  #     - "${WUZAPI_PORT:-8080}:8080"
+  #   environment:
+  #     - WUZAPI_ADMIN_TOKEN=${WUZAPI_ADMIN_TOKEN}
+  #     - WUZAPI_GLOBAL_ENCRYPTION_KEY=${WUZAPI_GLOBAL_ENCRYPTION_KEY}
+  #     - WUZAPI_GLOBAL_HMAC_KEY=${WUZAPI_GLOBAL_HMAC_KEY:-}
+  #     - WUZAPI_GLOBAL_WEBHOOK=${WUZAPI_GLOBAL_WEBHOOK:-}
+  #     - DB_USER=${DB_USER:-wuzapi}
+  #     - DB_PASSWORD=${DB_PASSWORD:-wuzapi}
+  #     - DB_NAME=${DB_NAME:-wuzapi}
+  #     - DB_HOST=db
+  #     - DB_PORT=${DB_PORT:-5432}
+  #     - TZ=${TZ:-America/Sao_Paulo}
+  #     - WEBHOOK_FORMAT=${WEBHOOK_FORMAT:-json}
+  #     - SESSION_DEVICE_NAME=${SESSION_DEVICE_NAME:-WuzAPI}
+  #     # RabbitMQ configuration Optional
+  #     - RABBITMQ_URL=amqp://wuzapi:wuzapi@rabbitmq:5672/
+  #     - RABBITMQ_QUEUE=whatsapp_events
+  #   depends_on:
+  #     db:
+  #       condition: service_healthy
+  #     rabbitmq:
+  #       condition: service_healthy
+  #   networks:
+  #     - wuzapi-network
+  #   restart: on-failure
 
   db:
     image: postgres:16
@@ -36,10 +36,10 @@ services:
       POSTGRES_USER: ${DB_USER:-wuzapi}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-wuzapi}
       POSTGRES_DB: ${DB_NAME:-wuzapi}
-    # ports:
-    #   - "${DB_PORT:-5432}:5432" # Uncomment to access the database directly from your host machine.
+    ports:
+      - "${DB_PORT:-5432}:5432" # Uncomment to access the database directly from your host machine.
     volumes:
-      - db_data:/var/lib/postgresql/data
+      - ./_data/postgres:/var/lib/postgresql/data
     networks:
       - wuzapi-network
     healthcheck:
@@ -47,7 +47,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
-    restart: always
+    restart: 'unless-stopped'
 
   rabbitmq:
     image: rabbitmq:3-management
@@ -60,7 +60,7 @@ services:
       - "5672:5672" # AMQP port
       - "15672:15672" # Management UI port
     volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
+      - ./_data/rabbitmq:/var/lib/rabbitmq
     networks:
       - wuzapi-network
     healthcheck:
@@ -68,12 +68,24 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    restart: always
+    restart: 'unless-stopped'
+
+  minio:
+    hostname: 'minio'
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "minioadmin"
+      MINIO_ROOT_PASSWORD: "minioadmin"
+    ports:
+      - "9000:9000" # API port
+      - "9001:9001" # Console port
+    volumes:
+      - './_data/minio:/data'
+    networks:
+      - 'wuzapi-network'
+    restart: 'unless-stopped'
 
 networks:
   wuzapi-network:
     driver: bridge
-
-volumes:
-  db_data:
-  rabbitmq_data:

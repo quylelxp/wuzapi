@@ -86,6 +86,31 @@ var migrations = []Migration{
 		Name:  "repair_webhook_use_proxy",
 		UpSQL: repairWebhookUseProxySQL,
 	},
+	{
+		ID:    13,
+		Name:  "add_days_to_sync_history",
+		UpSQL: addDaysToSyncHistorySQL,
+	},
+	{
+		ID:    14,
+		Name:  "add_conversation_sync_status",
+		UpSQL: addConversationSyncStatusSQL,
+	},
+	{
+		ID:    16,
+		Name:  "add_oldest_msg_from_me",
+		UpSQL: addOldestMsgFromMeSQL,
+	},
+	{
+		ID:    17,
+		Name:  "add_sync_reporting_columns",
+		UpSQL: addSyncReportingColumnsSQL,
+	},
+	{
+		ID:    18,
+		Name:  "add_sync_phase_log",
+		UpSQL: addSyncPhaseLogSQL,
+	},
 }
 
 const changeIDToStringSQL = `
@@ -253,6 +278,68 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS webhook_use_proxy BOOLEAN DEFAULT TRU
 // that already recorded a different migration 10 or 11 are repaired.
 const repairWebhookUseProxySQL = `
 ALTER TABLE users ADD COLUMN IF NOT EXISTS webhook_use_proxy BOOLEAN DEFAULT TRUE;
+`
+
+const addDaysToSyncHistorySQL = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS days_to_sync_history INTEGER DEFAULT 0;
+`
+
+const addConversationSyncStatusSQL = `
+CREATE TABLE IF NOT EXISTS conversation_sync_status (
+    user_id TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    chat_name TEXT,
+    end_of_history_transfer_type INTEGER DEFAULT 0,
+    oldest_synced_msg_id TEXT,
+    oldest_synced_msg_ts BIGINT,
+    newest_synced_msg_id TEXT,
+    newest_synced_msg_ts BIGINT,
+    sync_phase TEXT DEFAULT 'pending',
+    last_sync_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (user_id, chat_jid)
+);
+`
+
+const addOldestMsgFromMeSQL = `
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS oldest_synced_msg_from_me BOOLEAN DEFAULT FALSE;
+`
+
+const addSyncReportingColumnsSQL = `
+-- conversation_sync_status: reporting columns
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS chat_type TEXT DEFAULT '1:1';
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS passive_message_count INTEGER DEFAULT 0;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS ondemand_message_count INTEGER DEFAULT 0;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS ondemand_attempts INTEGER DEFAULT 0;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS ondemand_started_at TIMESTAMP;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS ondemand_finished_at TIMESTAMP;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS passive_started_at TIMESTAMP;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS passive_finished_at TIMESTAMP;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+ALTER TABLE conversation_sync_status ADD COLUMN IF NOT EXISTS lid_resolved BOOLEAN DEFAULT FALSE;
+
+-- message_history: track which sync phase delivered each message
+ALTER TABLE message_history ADD COLUMN IF NOT EXISTS sync_source TEXT DEFAULT 'live';
+`
+
+const addSyncPhaseLogSQL = `
+CREATE TABLE IF NOT EXISTS sync_phase_log (
+    id SERIAL PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    started_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMP,
+    conversation_count INTEGER DEFAULT 0,
+    message_count INTEGER DEFAULT 0,
+    duration_seconds DOUBLE PRECISION GENERATED ALWAYS AS (
+        CASE WHEN finished_at IS NOT NULL
+             THEN EXTRACT(EPOCH FROM (finished_at - started_at))
+             ELSE NULL
+        END
+    ) STORED
+);
+CREATE INDEX IF NOT EXISTS idx_sync_phase_log_user ON sync_phase_log (user_id, phase);
 `
 
 // GenerateRandomID creates a random string ID
@@ -525,6 +612,18 @@ func applyMigration(db *sqlx.DB, migration Migration) error {
 	} else if migration.ID == 10 || migration.ID == 12 {
 		if db.DriverName() == "sqlite" {
 			err = addColumnIfNotExistsSQLite(tx, "users", "webhook_use_proxy", "BOOLEAN DEFAULT 1")
+		} else {
+			_, err = tx.Exec(migration.UpSQL)
+		}
+	} else if migration.ID == 13 {
+		if db.DriverName() == "sqlite" {
+			err = addColumnIfNotExistsSQLite(tx, "users", "days_to_sync_history", "INTEGER DEFAULT 0")
+		} else {
+			_, err = tx.Exec(migration.UpSQL)
+		}
+	} else if migration.ID == 14 || migration.ID == 16 || migration.ID == 17 || migration.ID == 18 {
+		if db.DriverName() == "sqlite" {
+			err = nil
 		} else {
 			_, err = tx.Exec(migration.UpSQL)
 		}

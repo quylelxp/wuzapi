@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -204,7 +207,7 @@ func (s *server) authalice(next http.Handler) http.Handler {
 			}
 		} else {
 			ctx = context.WithValue(r.Context(), "userinfo", myuserinfo)
-			log.Info().Str("name", myuserinfo.(Values).Get("name")).Msg("User info name from Cache")
+			//log.Info().Str("name", myuserinfo.(Values).Get("name")).Msg("User info name from Cache")
 			txtid = myuserinfo.(Values).Get("Id")
 		}
 
@@ -868,17 +871,17 @@ func (s *server) GetStatus() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		userInfo := r.Context().Value("userinfo").(Values)
 
-		log.Info().
-			Str("Id", userInfo.Get("Id")).
-			Str("Jid", userInfo.Get("Jid")).
-			Str("Name", userInfo.Get("Name")).
-			Str("Webhook", userInfo.Get("Webhook")).
-			Str("Token", userInfo.Get("Token")).
-			Str("Events", userInfo.Get("Events")).
-			Str("Proxy", userInfo.Get("Proxy")).
-			Str("History", userInfo.Get("History")).
-			Str("HasHmac", userInfo.Get("HasHmac")).
-			Msg("User info values")
+		//log.Info().
+		//	Str("Id", userInfo.Get("Id")).
+		//	Str("Jid", userInfo.Get("Jid")).
+		//	Str("Name", userInfo.Get("Name")).
+		//	Str("Webhook", userInfo.Get("Webhook")).
+		//	Str("Token", userInfo.Get("Token")).
+		//	Str("Events", userInfo.Get("Events")).
+		//	Str("Proxy", userInfo.Get("Proxy")).
+		//	Str("History", userInfo.Get("History")).
+		//	Str("HasHmac", userInfo.Get("HasHmac")).
+		//	Msg("User info values")
 
 		txtid := userInfo.Get("Id")
 
@@ -3225,6 +3228,229 @@ func (s *server) RequestHistorySync() http.HandlerFunc {
 		}
 
 		return
+	}
+}
+
+// SyncConversation sends an on-demand history sync request for a single conversation.
+// Accepts any JID format (phone @s.whatsapp.net, LID @lid, or bare number).
+// Uses the oldest synced message ID from conversation_sync_status as anchor.
+// GET /session/syncconvo?jid=84967421035@s.whatsapp.net&count=50
+func (s *server) SyncConversation() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		txtid := r.Context().Value("userinfo").(Values).Get("Id")
+
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
+			return
+		}
+
+		myClient := clientManager.GetMyClient(txtid)
+		if myClient == nil || myClient.WAClient.Store == nil || myClient.WAClient.Store.ID == nil {
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("client store not available"))
+			return
+		}
+
+		query := r.URL.Query()
+		jidStr := query.Get("jid")
+		if jidStr == "" {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("jid parameter is required"))
+			return
+		}
+
+		count := 50
+		if countStr := query.Get("count"); countStr != "" {
+			if parsed, err := strconv.Atoi(countStr); err == nil && parsed > 0 {
+				count = parsed
+			}
+		}
+
+		chatJID, err := types.ParseJID(jidStr)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("invalid JID: %w", err))
+			return
+		}
+
+		// Resolve LID to phone-number JID if needed
+		requestJID := chatJID
+		resolvedFrom := ""
+		if chatJID.Server == types.HiddenUserServer {
+			pnJID, err := client.Store.LIDs.GetPNForLID(context.Background(), chatJID)
+			if err != nil || pnJID.IsEmpty() {
+				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("cannot resolve LID %s to phone JID", jidStr))
+				return
+			}
+			resolvedFrom = chatJID.String()
+			requestJID = pnJID
+		}
+
+		// Look up anchor from conversation_sync_status
+		var syncStatus struct {
+			OldestMsgID     *string `db:"oldest_synced_msg_id"`
+			OldestMsgTS     *int64  `db:"oldest_synced_msg_ts"`
+			OldestMsgFromMe bool    `db:"oldest_synced_msg_from_me"`
+		}
+		err = s.db.Get(&syncStatus, `
+			SELECT oldest_synced_msg_id, oldest_synced_msg_ts, oldest_synced_msg_from_me
+			FROM conversation_sync_status
+			WHERE user_id = $1 AND chat_jid = $2`, txtid, jidStr)
+		if err != nil || syncStatus.OldestMsgID == nil || syncStatus.OldestMsgTS == nil {
+			s.Respond(w, r, http.StatusNotFound, fmt.Errorf("no sync status found for conversation %s", jidStr))
+			return
+		}
+
+		msgInfo := &types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     requestJID,
+				IsFromMe: syncStatus.OldestMsgFromMe,
+				IsGroup:  false,
+			},
+			ID:        *syncStatus.OldestMsgID,
+			Timestamp: time.Unix(*syncStatus.OldestMsgTS, 0),
+		}
+
+		historyMsg := client.BuildHistorySyncRequest(msgInfo, count)
+		if historyMsg == nil {
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to build history sync request"))
+			return
+		}
+
+		resp, err := client.SendMessage(
+			context.Background(),
+			myClient.WAClient.Store.ID.ToNonAD(),
+			historyMsg,
+			whatsmeow.SendRequestExtra{Peer: true},
+		)
+		if err != nil {
+			log.Error().Err(err).Str("jid", jidStr).Msg("Failed to send on-demand sync for conversation")
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to send sync request"))
+			return
+		}
+
+		log.Info().
+			Str("inputJID", jidStr).
+			Str("requestJID", requestJID.String()).
+			Str("resolvedFrom", resolvedFrom).
+			Str("anchorMsgID", *syncStatus.OldestMsgID).
+			Int64("anchorMsgTS", *syncStatus.OldestMsgTS).
+			Int("count", count).
+			Msg("Single conversation on-demand sync request sent")
+
+		response := map[string]interface{}{
+			"details":       "On-demand sync request sent for conversation",
+			"input_jid":     jidStr,
+			"request_jid":   requestJID.String(),
+			"resolved_from": resolvedFrom,
+			"anchor_msg_id": *syncStatus.OldestMsgID,
+			"anchor_msg_ts": *syncStatus.OldestMsgTS,
+			"count":         count,
+			"timestamp":     resp.Timestamp.Unix(),
+		}
+		responseJson, err := json.Marshal(response)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+		} else {
+			s.Respond(w, r, http.StatusOK, string(responseJson))
+		}
+	}
+}
+
+// Deprecated: Just ignore this API, it was created for testing FULL_HISTORY_SYNC_ON_DEMAND,
+// which is an API for Whatsapp Business account and cannot be used in our case.
+//
+// RequestFullHistorySync sends a manually-constructed FULL_HISTORY_SYNC_ON_DEMAND
+// peer data operation request. whatsmeow has no builder for this request type, so
+// the protobuf message is assembled by hand here for testing whether on-demand
+// full history sync is supported for the connected account.
+func (s *server) RequestFullHistorySync() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		txtid := r.Context().Value("userinfo").(Values).Get("Id")
+
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
+			return
+		}
+
+		myClient := clientManager.GetMyClient(txtid)
+		if myClient == nil || myClient.WAClient.Store == nil || myClient.WAClient.Store.ID == nil {
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("client store not available"))
+			return
+		}
+
+		query := r.URL.Query()
+
+		durationDays := uint32(3650)
+		if d := query.Get("duration_days"); d != "" {
+			if parsed, err := strconv.ParseUint(d, 10, 32); err == nil && parsed > 0 {
+				durationDays = uint32(parsed)
+			}
+		}
+
+		historyFromTimestamp := uint64(time.Now().AddDate(0, 0, -int(durationDays)).Unix())
+		if ts := query.Get("history_from_timestamp"); ts != "" {
+			if parsed, err := strconv.ParseUint(ts, 10, 64); err == nil {
+				historyFromTimestamp = parsed
+			}
+		}
+
+		// Generate a unique request ID
+		reqIDBytes := make([]byte, 16)
+		rand.Read(reqIDBytes)
+		requestID := hex.EncodeToString(reqIDBytes)
+
+		// Build the FULL_HISTORY_SYNC_ON_DEMAND request manually
+		fullSyncMsg := &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
+				PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
+					PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_FULL_HISTORY_SYNC_ON_DEMAND.Enum(),
+					FullHistorySyncOnDemandRequest: &waE2E.PeerDataOperationRequestMessage_FullHistorySyncOnDemandRequest{
+						RequestMetadata: &waE2E.FullHistorySyncOnDemandRequestMetadata{
+							RequestID: proto.String(requestID),
+						},
+						HistorySyncConfig: store.DeviceProps.HistorySyncConfig,
+						FullHistorySyncOnDemandConfig: &waE2E.FullHistorySyncOnDemandConfig{
+							HistoryFromTimestamp: proto.Uint64(historyFromTimestamp),
+							HistoryDurationDays:  proto.Uint32(durationDays),
+						},
+					},
+				},
+			},
+		}
+
+		log.Info().
+			Str("userID", txtid).
+			Str("requestID", requestID).
+			Uint64("historyFromTimestamp", historyFromTimestamp).
+			Uint32("durationDays", durationDays).
+			Msg("Sending FULL_HISTORY_SYNC_ON_DEMAND request")
+
+		resp, err := client.SendMessage(
+			context.Background(),
+			myClient.WAClient.Store.ID.ToNonAD(),
+			fullSyncMsg,
+			whatsmeow.SendRequestExtra{Peer: true},
+		)
+		if err != nil {
+			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send full history sync on demand request")
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to send full history sync request"))
+			return
+		}
+
+		response := map[string]interface{}{
+			"details":                "Full history sync on demand request sent",
+			"request_id":             requestID,
+			"timestamp":              resp.Timestamp.Unix(),
+			"history_from_timestamp": historyFromTimestamp,
+			"duration_days":          durationDays,
+		}
+		responseJson, err := json.Marshal(response)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+		} else {
+			s.Respond(w, r, http.StatusOK, string(responseJson))
+		}
 	}
 }
 
@@ -6987,7 +7213,7 @@ func (s *server) syncHistoryForChat(ctx context.Context, userID string, chatJID 
 // save outgoing message to history
 func (s *server) saveOutgoingMessageToHistory(userID, chatJID, messageID, messageType, textContent, mediaLink string, historyLimit int) {
 	if historyLimit > 0 {
-		err := s.saveMessageToHistory(userID, chatJID, "me", messageID, messageType, textContent, mediaLink, "", "")
+		err := s.saveMessageToHistory(userID, chatJID, "me", messageID, time.Now(), messageType, textContent, mediaLink, "", "", "live")
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to save outgoing message to history")
 		} else {
